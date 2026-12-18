@@ -11,10 +11,10 @@ import android.os.ParcelFileDescriptor
 import android.content.pm.ServiceInfo
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.net.URL
-import java.util.concurrent.Executors
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
-import javax.net.ssl.HttpsURLConnection
 
 class AdBlockVpnService : VpnService() {
 
@@ -23,7 +23,6 @@ class AdBlockVpnService : VpnService() {
 
     private val running = AtomicBoolean(false)
     private val blocker = DnsBlocker()
-    private val executor = Executors.newFixedThreadPool(4)
     private val outputLock = Any()
 
     override fun onStartCommand(
@@ -32,32 +31,29 @@ class AdBlockVpnService : VpnService() {
         startId: Int
     ): Int {
         when (intent?.action) {
+            "START" -> startVpn()
             "STOP" -> {
                 stopVpn()
                 stopSelf()
             }
-
-            "START" -> startVpn()
         }
-
         return START_NOT_STICKY
     }
 
     private fun createNotification(): Notification {
         val channelId = "ad_block_vpn"
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT >= 26) {
             val channel = NotificationChannel(
                 channelId,
                 "AD BLOCK Koruması",
                 NotificationManager.IMPORTANCE_LOW
             )
-
             getSystemService(NotificationManager::class.java)
                 .createNotificationChannel(channel)
         }
 
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val builder = if (Build.VERSION.SDK_INT >= 26) {
             Notification.Builder(this, channelId)
         } else {
             @Suppress("DEPRECATION")
@@ -66,14 +62,14 @@ class AdBlockVpnService : VpnService() {
 
         return builder
             .setContentTitle("AD BLOCK")
-            .setContentText("DNS koruması çalışıyor")
+            .setContentText("DNS filtreleme çalışıyor")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setOngoing(true)
             .build()
     }
 
     private fun startVpn() {
-        if (running.get()) return
+        if (!running.compareAndSet(false, true)) return
 
         try {
             val notification = createNotification()
@@ -92,25 +88,26 @@ class AdBlockVpnService : VpnService() {
                 .setSession("AD BLOCK")
                 .setMtu(1500)
                 .addAddress("10.0.0.2", 32)
-                .addDnsServer("1.1.1.1")
-                .addRoute("1.1.1.1", 32)
+                .addDnsServer("10.0.0.1")
+                .addRoute("10.0.0.1", 32)
                 .addDisallowedApplication(packageName)
 
             vpnInterface = builder.establish()
 
             if (vpnInterface == null) {
+                running.set(false)
                 stopForeground(true)
                 stopSelf()
                 return
             }
 
-            running.set(true)
-
             worker = Thread {
                 readPackets()
-            }.also { it.start() }
+            }.also {
+                it.start()
+            }
 
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             running.set(false)
             stopForeground(true)
             stopSelf()
@@ -127,17 +124,11 @@ class AdBlockVpnService : VpnService() {
 
             while (running.get()) {
                 val length = input.read(buffer)
-
                 if (length <= 0) continue
 
-                val packet = buffer.copyOf(length)
-
-                executor.execute {
-                    processPacket(packet, output)
-                }
+                processPacket(buffer.copyOf(length), output)
             }
-
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             if (running.get()) {
                 running.set(false)
                 stopSelf()
@@ -149,93 +140,94 @@ class AdBlockVpnService : VpnService() {
         packet: ByteArray,
         output: FileOutputStream
     ) {
-        try {
-            if (packet.size < 28) return
+        if (packet.size < 28) return
 
-            val version = (packet[0].toInt() ushr 4) and 15
-            if (version != 4) return
+        val version = (packet[0].toInt() ushr 4) and 15
+        if (version != 4) return
 
-            if ((packet[9].toInt() and 255) != 17) return
+        val ipLength = (packet[0].toInt() and 15) * 4
+        if (ipLength < 20 || packet.size < ipLength + 8) return
 
-            val ipLength = (packet[0].toInt() and 15) * 4
-            if (ipLength < 20 || packet.size < ipLength + 8) return
+        if ((packet[9].toInt() and 255) != 17) return
 
-            val udp = ipLength
+        val udp = ipLength
 
-            val destinationPort =
-                ((packet[udp + 2].toInt() and 255) shl 8) or
+        val destinationPort =
+            ((packet[udp + 2].toInt() and 255) shl 8) or
                 (packet[udp + 3].toInt() and 255)
 
-            if (destinationPort != 53) return
+        if (destinationPort != 53) return
 
-            val dnsQuery = packet.copyOfRange(
-                udp + 8,
-                packet.size
-            )
+        val udpLength =
+            ((packet[udp + 4].toInt() and 255) shl 8) or
+                (packet[udp + 5].toInt() and 255)
 
-            val domain = DnsPacket.getDomain(dnsQuery) ?: return
+        if (udpLength < 8 || udp + udpLength > packet.size) return
 
-            val dnsResponse = if (blocker.shouldBlock(domain)) {
-                DnsPacket.blockedResponse(dnsQuery)
-            } else {
-                resolveDns(dnsQuery) ?: return
+        val query = packet.copyOfRange(
+            udp + 8,
+            udp + udpLength
+        )
+
+        val domain = DnsPacket.getDomain(query) ?: return
+
+        val response = if (blocker.shouldBlock(domain)) {
+            DnsPacket.blockedResponse(query)
+        } else {
+            resolveDns(query) ?: return
+        }
+
+        if (response.isEmpty()) return
+
+        val reply = buildResponsePacket(
+            packet,
+            ipLength,
+            response
+        )
+
+        synchronized(outputLock) {
+            if (running.get()) {
+                output.write(reply)
             }
-
-            val responsePacket = buildResponsePacket(
-                packet,
-                ipLength,
-                dnsResponse
-            )
-
-            synchronized(outputLock) {
-                if (running.get()) {
-                    output.write(responsePacket)
-                }
-            }
-
-        } catch (_: Exception) {
         }
     }
 
     private fun resolveDns(query: ByteArray): ByteArray? {
-        var connection: HttpsURLConnection? = null
+        var socket: DatagramSocket? = null
 
         return try {
-            connection = URL(
-                "https://cloudflare-dns.com/dns-query"
-            ).openConnection() as HttpsURLConnection
+            socket = DatagramSocket(null)
 
-            connection.requestMethod = "POST"
-            connection.connectTimeout = 5000
-            connection.readTimeout = 5000
-            connection.doOutput = true
-
-            connection.setRequestProperty(
-                "Content-Type",
-                "application/dns-message"
-            )
-
-            connection.setRequestProperty(
-                "Accept",
-                "application/dns-message"
-            )
-
-            connection.outputStream.use {
-                it.write(query)
+            if (!protect(socket)) {
+                return null
             }
 
-            if (connection.responseCode == 200) {
-                connection.inputStream.use {
-                    it.readBytes()
-                }
-            } else {
-                null
-            }
+            socket.connect(
+                InetSocketAddress("1.1.1.1", 53)
+            )
+            socket.soTimeout = 5000
+
+            socket.send(
+                DatagramPacket(
+                    query,
+                    query.size
+                )
+            )
+
+            val buffer = ByteArray(4096)
+            val response = DatagramPacket(
+                buffer,
+                buffer.size
+            )
+
+            socket.receive(response)
+
+            buffer.copyOf(response.length)
 
         } catch (_: Exception) {
             null
         } finally {
-            connection?.disconnect()
+            socket?.close()
         }
     }
 
@@ -256,7 +248,6 @@ class AdBlockVpnService : VpnService() {
 
         result[2] = (result.size shr 8).toByte()
         result[3] = result.size.toByte()
-
         result[10] = 0
         result[11] = 0
 
@@ -272,13 +263,7 @@ class AdBlockVpnService : VpnService() {
         result[udp + 6] = 0
         result[udp + 7] = 0
 
-        System.arraycopy(
-            dns,
-            0,
-            result,
-            udp + 8,
-            dns.size
-        )
+        System.arraycopy(dns, 0, result, udp + 8, dns.size)
 
         var sum = 0L
         var i = 0
@@ -311,8 +296,6 @@ class AdBlockVpnService : VpnService() {
         }
 
         vpnInterface = null
-
-        executor.shutdownNow()
 
         if (Build.VERSION.SDK_INT >= 24) {
             stopForeground(STOP_FOREGROUND_REMOVE)
